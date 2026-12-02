@@ -20,6 +20,7 @@ concurrency:
 jobs:
   update-download-count:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
 
     steps:
       - name: Checkout repository
@@ -27,44 +28,211 @@ jobs:
         with:
           ref: main
 
-      - name: Calculate installer downloads
+      - name: Calculate and validate installer downloads
         id: downloads
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
+        shell: python
         run: |
-          set -euo pipefail
+          import json
+          import os
+          import re
+          import subprocess
+          import time
+          from pathlib import Path
 
-          WINDOWS_REPO="Radio-Design-Labs/Console-3.0-Releases"
-          MACOS_REPO="Radio-Design-Labs/Console-3.0-macOS-Releases"
+          MAX_ATTEMPTS = 3
+          RETRY_DELAY = 15
 
-          WINDOWS_ASSET="RDL-Console-3-Setup.exe"
-          MACOS_ASSET="RDL-Console-3-Setup.dmg"
+          WINDOWS_REPO = "Radio-Design-Labs/Console-3.0-Releases"
+          MACOS_REPO = "Radio-Design-Labs/Console-3.0-macOS-Releases"
 
-          count_downloads() {
-            local repo="$1"
-            local asset="$2"
+          WINDOWS_ASSET = "RDL-Console-3-Setup.exe"
+          MACOS_ASSET = "RDL-Console-3-Setup.dmg"
 
-            gh api --paginate "repos/$repo/releases?per_page=100" \
-              --jq ".[] | select(.draft == false) | .assets[] | select(.name == \"$asset\") | .download_count" \
-              | awk '{ total += $1 } END { print total + 0 }'
-          }
+          readme = Path("README.md").read_text(encoding="utf-8")
 
-          echo "Reading Windows releases..."
-          WINDOWS_TOTAL=$(count_downloads "$WINDOWS_REPO" "$WINDOWS_ASSET")
+          def read_previous_count(marker):
+              pattern = (
+                  re.escape(f"<!-- {marker}_START -->")
+                  + r"\s*(\d+)\s*"
+                  + re.escape(f"<!-- {marker}_END -->")
+              )
 
-          echo "Reading macOS releases..."
-          MACOS_TOTAL=$(count_downloads "$MACOS_REPO" "$MACOS_ASSET")
+              matches = re.findall(pattern, readme)
 
-          COMBINED_TOTAL=$((WINDOWS_TOTAL + MACOS_TOTAL))
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      f"Expected exactly one valid {marker} marker pair."
+                  )
 
-          echo "Windows installer downloads: $WINDOWS_TOTAL"
-          echo "macOS installer downloads: $MACOS_TOTAL"
-          echo "Combined installer downloads: $COMBINED_TOTAL"
+              return int(matches[0])
 
-          echo "windows=$WINDOWS_TOTAL" >> "$GITHUB_OUTPUT"
-          echo "macos=$MACOS_TOTAL" >> "$GITHUB_OUTPUT"
-          echo "total=$COMBINED_TOTAL" >> "$GITHUB_OUTPUT"
+          previous_windows = read_previous_count(
+              "WINDOWS_DOWNLOAD_COUNT"
+          )
+
+          previous_macos = read_previous_count(
+              "MACOS_DOWNLOAD_COUNT"
+          )
+
+          previous_combined = read_previous_count(
+              "DOWNLOAD_COUNT"
+          )
+
+          if previous_combined != previous_windows + previous_macos:
+              raise RuntimeError(
+                  "Existing README download totals are inconsistent."
+              )
+
+          def count_downloads(repo, asset_name, previous_total):
+              for attempt in range(1, MAX_ATTEMPTS + 1):
+                  print(
+                      f"\nReading {repo} "
+                      f"(attempt {attempt}/{MAX_ATTEMPTS})",
+                      flush=True
+                  )
+
+                  try:
+                      result = subprocess.run(
+                          [
+                              "gh",
+                              "api",
+                              "--paginate",
+                              "--slurp",
+                              f"repos/{repo}/releases?per_page=100",
+                          ],
+                          check=True,
+                          capture_output=True,
+                          text=True,
+                          timeout=60
+                      )
+
+                      pages = json.loads(result.stdout)
+
+                      if not isinstance(pages, list) or not pages:
+                          raise RuntimeError(
+                              "API returned no valid release pages."
+                          )
+
+                      total = 0
+                      matching_assets = 0
+                      release_ids = set()
+
+                      for page in pages:
+                          if not isinstance(page, list):
+                              raise RuntimeError(
+                                  "Unexpected API response structure."
+                              )
+
+                          for release in page:
+                              if release["draft"]:
+                                  continue
+
+                              release_id = release["id"]
+
+                              if release_id in release_ids:
+                                  raise RuntimeError(
+                                      "Duplicate release returned by API."
+                                  )
+
+                              release_ids.add(release_id)
+
+                              tag = release["tag_name"]
+                              assets = release["assets"]
+
+                              if not isinstance(assets, list):
+                                  raise RuntimeError(
+                                      f"Invalid asset data for {tag}."
+                                  )
+
+                              for asset in assets:
+                                  if asset["name"] != asset_name:
+                                      continue
+
+                                  downloads = asset["download_count"]
+
+                                  if (
+                                      type(downloads) is not int
+                                      or downloads < 0
+                                  ):
+                                      raise RuntimeError(
+                                          f"Invalid download count for {tag}."
+                                      )
+
+                                  matching_assets += 1
+                                  total += downloads
+
+                                  print(
+                                      f"  {tag}: {downloads} downloads",
+                                      flush=True
+                                  )
+
+                      if matching_assets == 0:
+                          raise RuntimeError(
+                              f"No matching installer assets found: "
+                              f"{asset_name}"
+                          )
+
+                      print(f"Matching installer assets: {matching_assets}")
+                      print(f"Previous total: {previous_total}")
+                      print(f"Retrieved total: {total}")
+
+                      if total < previous_total:
+                          raise RuntimeError(
+                              f"Download count decreased from "
+                              f"{previous_total} to {total}."
+                          )
+
+                      return total
+
+                  except Exception as error:
+                      print(
+                          f"::warning::Download count attempt "
+                          f"{attempt} failed for {repo}: {error}",
+                          flush=True
+                      )
+
+                      if attempt == MAX_ATTEMPTS:
+                          raise RuntimeError(
+                              f"Unable to validate download statistics "
+                              f"for {repo}. README will not be modified."
+                          ) from error
+
+                      print(
+                          f"Retrying in {RETRY_DELAY} seconds...",
+                          flush=True
+                      )
+
+                      time.sleep(RETRY_DELAY)
+
+          windows_total = count_downloads(
+              WINDOWS_REPO,
+              WINDOWS_ASSET,
+              previous_windows
+          )
+
+          macos_total = count_downloads(
+              MACOS_REPO,
+              MACOS_ASSET,
+              previous_macos
+          )
+
+          combined_total = windows_total + macos_total
+
+          print("\nValidated download statistics:")
+          print(f"Windows installer downloads: {windows_total}")
+          print(f"macOS installer downloads: {macos_total}")
+          print(f"Combined installer downloads: {combined_total}")
+
+          with open(
+              os.environ["GITHUB_OUTPUT"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+              output.write(f"windows={windows_total}\n")
+              output.write(f"macos={macos_total}\n")
+              output.write(f"total={combined_total}\n")
 
       - name: Update README
         shell: python
@@ -81,31 +249,59 @@ jobs:
           text = readme.read_text(encoding="utf-8")
 
           counts = {
-              "WINDOWS_DOWNLOAD_COUNT": os.environ["WINDOWS_TOTAL"],
-              "MACOS_DOWNLOAD_COUNT": os.environ["MACOS_TOTAL"],
-              "DOWNLOAD_COUNT": os.environ["DOWNLOAD_TOTAL"],
+              "WINDOWS_DOWNLOAD_COUNT": int(
+                  os.environ["WINDOWS_TOTAL"]
+              ),
+              "MACOS_DOWNLOAD_COUNT": int(
+                  os.environ["MACOS_TOTAL"]
+              ),
+              "DOWNLOAD_COUNT": int(
+                  os.environ["DOWNLOAD_TOTAL"]
+              ),
           }
+
+          if any(total < 0 for total in counts.values()):
+              raise RuntimeError("Negative download count detected.")
+
+          if counts["DOWNLOAD_COUNT"] != (
+              counts["WINDOWS_DOWNLOAD_COUNT"]
+              + counts["MACOS_DOWNLOAD_COUNT"]
+          ):
+              raise RuntimeError("Combined download count is invalid.")
 
           for marker, total in counts.items():
               start = f"<!-- {marker}_START -->"
               end = f"<!-- {marker}_END -->"
 
-              pattern = re.escape(start) + r".*?" + re.escape(end)
-              replacement = f"{start}{total}{end}"
-
-              text, count = re.subn(
-                  pattern,
-                  replacement,
-                  text,
-                  flags=re.DOTALL
+              pattern = (
+                  re.escape(start)
+                  + r"\s*(\d+)\s*"
+                  + re.escape(end)
               )
 
-              if count != 1:
+              matches = re.findall(pattern, text)
+
+              if len(matches) != 1:
                   raise RuntimeError(
-                      f"Expected exactly one {marker} marker pair, found {count}"
+                      f"Expected exactly one valid {marker} marker pair."
                   )
 
-              print(f"{marker}: {total}")
+              previous_total = int(matches[0])
+
+              if total < previous_total:
+                  raise RuntimeError(
+                      f"{marker} decreased unexpectedly."
+                  )
+
+              replacement = f"{start}{total}{end}"
+
+              text = re.sub(
+                  pattern,
+                  replacement,
+                  text
+              )
+
+              print(f"{marker}: {previous_total} -> {total}")
 
           readme.write_text(text, encoding="utf-8")
 
