@@ -10,9 +10,9 @@ Download the latest version of RDL Console 3 from the RDL website.
 
 | Platform | Total Installer Downloads |
 |----------|--------------------------:|
-| Windows | <!-- WINDOWS_DOWNLOAD_COUNT_START -->1074<!-- WINDOWS_DOWNLOAD_COUNT_END --> |
-| macOS | <!-- MACOS_DOWNLOAD_COUNT_START -->27<!-- MACOS_DOWNLOAD_COUNT_END --> |
-| **Combined** | **<!-- DOWNLOAD_COUNT_START -->1101<!-- DOWNLOAD_COUNT_END -->** |
+| Windows | <!-- WINDOWS_DOWNLOAD_COUNT_START -->1093<!-- WINDOWS_DOWNLOAD_COUNT_END --> |
+| macOS | <!-- MACOS_DOWNLOAD_COUNT_START -->31<!-- MACOS_DOWNLOAD_COUNT_END --> |
+| **Combined** | **<!-- DOWNLOAD_COUNT_START -->1124<!-- DOWNLOAD_COUNT_END -->** |
 
 Download statistics are automatically updated daily.
 
